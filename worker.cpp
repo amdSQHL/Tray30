@@ -1,5 +1,7 @@
 #define _UNICODE
 #define _WIN32_WINNT 0x0A00
+#include <cmath>
+#include <dwrite_1.h>
 #include <initguid.h>
 #include <stdio.h>
 #include <uiautomation.h>
@@ -21,7 +23,7 @@ template <class T> struct Ptr
 };
 const wchar_t *cls = L"Clock30Lite.Panel.1";
 HWND panel, bar;
-RECT area;
+RECT area, button;
 COLORREF bg;
 bool preview = false;
 UINT restartMsg;
@@ -103,7 +105,7 @@ Interaction interaction = Interaction::Normal;
 void updatePointer()
 {
     POINT pt{};
-    bool over = IsWindowVisible(panel) && GetCursorPos(&pt) && PtInRect(&area, pt);
+    bool over = IsWindowVisible(panel) && GetCursorPos(&pt) && PtInRect(&button, pt);
     bool pressed = over && (GetAsyncKeyState(GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON) & 0x8000);
     auto next = pressed ? Interaction::Pressed : over ? Interaction::Hover : Interaction::Normal;
     if (next != interaction)
@@ -114,96 +116,183 @@ void updatePointer()
     SetTimer(panel, 4, over ? 32 : 150, nullptr);
 }
 
-void drawLine(HDC dc, RECT line, const wchar_t *text)
+// DirectWrite uses fractional advances. Rounding each glyph to a pixel
+// changes the spacing of a ten-character date by several pixels.
+struct Typography
 {
-    SIZE sz{};
-    int n = lstrlenW(text);
-    GetTextExtentPoint32W(dc, text, n, &sz);
-    int width = line.right - line.left;
-    // The variable font has proportional digits. Use tabular spacing
-    // for the calendar row when there is room, retaining right alignment.
-    if (wcschr(text, L'/') && sz.cx < width && n < 32)
+    Ptr<IDWriteFactory> factory;
+    Ptr<IDWriteGdiInterop> interop;
+    Ptr<IDWriteRenderingParams> params;
+    Ptr<IDWriteFontFace> face;
+    DWRITE_FONT_METRICS metrics{};
+    bool init()
     {
-        int dx[32]{};
-        int extra = width - sz.cx;
-        int used = 0;
-        int digitWidth = 0;
-        GetCharWidth32W(dc, L'0', L'0', &digitWidth);
-        for (int i = 0; i < n; ++i)
+        if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                       reinterpret_cast<IUnknown **>(&factory.p))))
+            return false;
+        Ptr<IDWriteFontCollection> collection;
+        Ptr<IDWriteFontFamily> family;
+        Ptr<IDWriteFont> font;
+        UINT32 i = 0;
+        BOOL found = FALSE;
+        if (FAILED(factory->GetGdiInterop(&interop.p)) || FAILED(factory->CreateRenderingParams(&params.p)) ||
+            FAILED(factory->GetSystemFontCollection(&collection.p)) ||
+            FAILED(collection->FindFamilyName(L"Segoe UI", &i, &found)) || !found ||
+            FAILED(collection->GetFontFamily(i, &family.p)) ||
+            FAILED(family->GetFirstMatchingFont(DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                                DWRITE_FONT_STYLE_NORMAL, &font.p)) ||
+            FAILED(font->CreateFontFace(&face.p)))
+            return false;
+        face->GetMetrics(&metrics);
+        return metrics.designUnitsPerEm != 0;
+    }
+};
+Typography *style;
+struct TextLine
+{
+    UINT16 ids[32]{};
+    FLOAT advances[32]{};
+    DWRITE_GLYPH_RUN run{};
+    float width = 0;
+    void set(const wchar_t *text, float em)
+    {
+        UINT32 codes[32]{};
+        UINT32 n = lstrlenW(text);
+        for (UINT32 i = 0; i < n; i++)
+            codes[i] = text[i];
+        auto face = style->face.p;
+        face->GetGlyphIndices(codes, n, ids);
+        DWRITE_GLYPH_METRICS gm[32]{};
+        face->GetDesignGlyphMetrics(ids, n, gm, FALSE);
+        width = 0;
+        for (UINT32 i = 0; i < n; i++)
         {
-            SIZE glyph{};
-            GetTextExtentPoint32W(dc, text + i, 1, &glyph);
-            dx[i] = glyph.cx;
-            if (i < n - 1 && text[i] != L'/' && dx[i] < digitWidth && extra > 0)
-            {
-                int pad = digitWidth - dx[i];
-                if (pad > extra)
-                    pad = extra;
-                dx[i] += pad;
-                extra -= pad;
-            }
-            if (i == 4 && text[i] == L'/' && extra > 0)
-            {
-                ++dx[i];
-                --extra;
-            }
-            used += dx[i];
+            advances[i] = em * gm[i].advanceWidth / style->metrics.designUnitsPerEm;
+            width += advances[i];
         }
-        if (used <= width)
+        run = {face, em, n, ids, advances, nullptr, FALSE, 0};
+    }
+    void draw(IDWriteBitmapRenderTarget *rt, float right, float baseline, COLORREF color)
+    {
+        rt->DrawGlyphRun(right - width, baseline, DWRITE_MEASURING_MODE_NATURAL, &run, style->params.p, color, nullptr);
+    }
+};
+TextLine clockLine, calendarLine;
+int rightPad, timePad;
+
+// Check the narrow strip immediately left of the clock before widening it.
+// Keep the sample in memory only and leave neighboring tray icons untouched.
+int freeSpace(RECT r, int wanted)
+{
+    if (wanted <= 0)
+        return 0;
+    int h = r.bottom - r.top;
+    HDC screen = GetDC(nullptr), copy = CreateCompatibleDC(screen);
+    HBITMAP bits = CreateCompatibleBitmap(screen, wanted, h);
+    auto old = SelectObject(copy, bits);
+    int safe = 0;
+    if (BitBlt(copy, 0, 0, wanted, h, screen, r.left - wanted, r.top, SRCCOPY))
+    {
+        for (int x = wanted - 1; x >= 0; --x)
         {
-            ExtTextOutW(dc, line.right - used, line.top + (line.bottom - line.top - sz.cy) / 2, 0, nullptr, text, n,
-                        dx);
-            return;
+            bool clear = true;
+            for (int y = 0; y < h; y++)
+            {
+                COLORREF v = GetPixel(copy, x, y);
+                if (v == CLR_INVALID || abs(int(GetRValue(v)) - GetRValue(bg)) > 30 ||
+                    abs(int(GetGValue(v)) - GetGValue(bg)) > 30 || abs(int(GetBValue(v)) - GetBValue(bg)) > 30)
+                {
+                    clear = false;
+                    break;
+                }
+            }
+            if (!clear)
+                break;
+            ++safe;
         }
     }
-    int state = SaveDC(dc);
-    // Keep the same baseline and height even if yesterday has more digits.
-    if (sz.cx > width && width > 0)
+    SelectObject(copy, old);
+    DeleteObject(bits);
+    DeleteDC(copy);
+    ReleaseDC(nullptr, screen);
+    return safe;
+}
+
+void layout(RECT &r, int dpi)
+{
+    float em = 12.f * dpi / 96.f;
+    clockLine.set(txt, em);
+    calendarLine.set(dateText, em);
+    // Keep fractional glyph positions but snap the right edge to a device pixel.
+    timePad = rightPad = MulDiv(10, dpi, 288);
+    // Leave the original top separator and outer taskbar margins exposed.
+    int inset = MulDiv(4, dpi, 96);
+    r.top += inset;
+    r.bottom -= inset;
+    int width = r.right - r.left;
+    int need = int(ceilf(calendarLine.width)) + rightPad + MulDiv(1, dpi, 96) - width;
+    int limit = MulDiv(12, dpi, 96);
+    if (need > limit)
+        need = limit;
+    static RECT last{};
+    static int spare = 0;
+    if (!EqualRect(&r, &last) || !IsWindowVisible(panel))
     {
-        SetGraphicsMode(dc, GM_ADVANCED);
-        XFORM scale = {float(width) / sz.cx, 0, 0, 1, float(line.left), 0};
-        SetWorldTransform(dc, &scale);
-        line.left = 0;
-        line.right = sz.cx;
+        spare = freeSpace(r, need);
+        last = r;
     }
-    DrawTextW(dc, text, n, &line, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP);
-    RestoreDC(dc, state);
+    if (need > 0)
+    {
+        r.left -= spare < need ? spare : need;
+        // A wider button has a slightly different trailing inset in Explorer.
+        if (spare > 0)
+            timePad = rightPad = MulDiv(8, dpi, 288);
+    }
+    int available = r.right - r.left;
+    if (calendarLine.width + rightPad + 1 > available)
+        rightPad = 1;
+    // A compact taskbar may have no free space. Keep full-sized, unscaled
+    // glyphs and use a shorter year before resorting to month/day.
+    if (calendarLine.width + rightPad + 1 > available)
+        calendarLine.set(dateText + 2, em);
+    if (calendarLine.width + rightPad + 1 > available)
+        calendarLine.set(dateText + 5, em);
 }
 
 void paintClock(HDC dc, RECT rc, int dpi)
 {
-    const int mid = rc.bottom / 2, gap = MulDiv(8, dpi, 96);
+    Ptr<IDWriteBitmapRenderTarget> rt;
+    if (FAILED(style->interop->CreateBitmapRenderTarget(dc, rc.right, rc.bottom, &rt.p)))
+        return;
+    Ptr<IDWriteBitmapRenderTarget1> aa;
+    if (SUCCEEDED(rt->QueryInterface(__uuidof(IDWriteBitmapRenderTarget1), reinterpret_cast<void **>(&aa.p))))
+        aa->SetTextAntialiasMode(DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    rt->SetPixelsPerDip(1);
+    HDC target = rt->GetMemoryDC();
     const bool light = GetRValue(bg) * 299 + GetGValue(bg) * 587 + GetBValue(bg) * 114 > 135000;
-    const bool down = interaction == Interaction::Pressed;
+    bool down = interaction == Interaction::Pressed;
     auto brush = CreateSolidBrush(bg);
-    FillRect(dc, &rc, brush);
+    FillRect(target, &rc, brush);
     DeleteObject(brush);
     if (interaction != Interaction::Normal)
     {
-        int alpha = down ? 10 : 16;
+        int alpha = down ? 10 : 15;
         auto tint = [&](int c) { return (c * (255 - alpha) + (light ? 0 : 255) * alpha) / 255; };
         auto fill = CreateSolidBrush(RGB(tint(GetRValue(bg)), tint(GetGValue(bg)), tint(GetBValue(bg))));
-        auto prev = SelectObject(dc, fill);
-        auto pen = SelectObject(dc, GetStockObject(NULL_PEN));
-        int inset = MulDiv(4, dpi, 96);
-        RoundRect(dc, 0, inset, rc.right + 1, rc.bottom - inset + 1, gap, gap);
-        SelectObject(dc, pen);
-        SelectObject(dc, prev);
+        auto prev = SelectObject(target, fill);
+        auto pen = SelectObject(target, GetStockObject(NULL_PEN));
+        int diameter = MulDiv(8, dpi, 96);
+        // The right-hand corner belongs to the native clock/notification group.
+        RoundRect(target, 0, 0, rc.right + diameter / 2 + 1, rc.bottom + 1, diameter, diameter);
+        SelectObject(target, pen);
+        SelectObject(target, prev);
         DeleteObject(fill);
     }
-    SetBkMode(dc, TRANSPARENT);
     int c = light ? (down ? 92 : 24) : (down ? 207 : 255);
-    SetTextColor(dc, RGB(c, c, c));
-    auto font = CreateFontW(-MulDiv(12, dpi, 96), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
-                            ANTIALIASED_QUALITY, 0, L"Segoe UI Variable Text");
-    auto old = SelectObject(dc, font);
-    rc.left += MulDiv(2, dpi, 96);
-    rc.right -= MulDiv(4, dpi, 96);
-    int base = mid - 1;
-    drawLine(dc, {rc.left, base - gap * 2, rc.right + 1, base}, txt);
-    drawLine(dc, {rc.left, base, rc.right, base + gap * 2}, dateText);
-    SelectObject(dc, old);
-    DeleteObject(font);
+    float mid = rc.bottom / 2.f;
+    clockLine.draw(rt.p, rc.right - timePad, mid - MulDiv(4, dpi, 96), RGB(c, c, c));
+    calendarLine.draw(rt.p, rc.right - rightPad, mid + MulDiv(12, dpi, 96), RGB(c, c, c));
+    BitBlt(dc, 0, 0, rc.right, rc.bottom, target, 0, 0, SRCCOPY);
 }
 void refresh()
 {
@@ -236,7 +325,7 @@ void refresh()
 
     if (GetWindow(panel, GW_OWNER) != bar)
         SetWindowLongPtrW(panel, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(bar));
-    area = next;
+    button = area = next;
     if (!visible())
     {
         ShowWindow(panel, SW_HIDE);
@@ -245,11 +334,12 @@ void refresh()
     if (!IsWindowVisible(panel))
     {
         HDC screen = GetDC(nullptr);
-        bg = GetPixel(screen, area.left + 2, area.top + 3);
+        bg = GetPixel(screen, area.left + 2, area.top + MulDiv(3, GetDpiForWindow(bar), 96));
         ReleaseDC(nullptr, screen);
         if (bg == CLR_INVALID)
             bg = RGB(32, 32, 32);
     }
+    layout(area, GetDpiForWindow(bar));
     SetWindowPos(panel, HWND_TOPMOST, area.left, area.top, area.right - area.left, area.bottom - area.top,
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
     updatePointer();
@@ -309,14 +399,7 @@ LRESULT CALLBACK proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
         HDC dc = BeginPaint(w, &ps);
         RECT rc;
         GetClientRect(w, &rc);
-        HDC buffer = CreateCompatibleDC(dc);
-        HBITMAP bitmap = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
-        auto old = SelectObject(buffer, bitmap);
-        paintClock(buffer, rc, GetDpiForWindow(w));
-        BitBlt(dc, 0, 0, rc.right, rc.bottom, buffer, 0, 0, SRCCOPY);
-        SelectObject(buffer, old);
-        DeleteObject(bitmap);
-        DeleteDC(buffer);
+        paintClock(dc, rc, GetDpiForWindow(w));
         EndPaint(w, &ps);
         return 0;
     }
@@ -363,6 +446,17 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, LPWSTR args, int)
         return 0;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    struct Apartment
+    {
+        ~Apartment()
+        {
+            CoUninitialize();
+        }
+    } apartment;
+    Typography typography;
+    style = &typography;
+    if (!style->init())
+        return 5;
     restartMsg = RegisterWindowMessageW(L"TaskbarCreated");
     WNDCLASSW wc{};
     wc.lpfnWndProc = proc;
@@ -397,7 +491,6 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, LPWSTR args, int)
         UnhookWinEvent(move);
     if (fg)
         UnhookWinEvent(fg);
-    CoUninitialize();
     CloseHandle(lock);
     return 0;
 }
