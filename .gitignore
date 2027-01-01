@@ -1,0 +1,9 @@
+*.exe
+*.png
+*.zip
+*.obj
+*.o
+*.pdb
+inspect.ps1
+integration.ps1
+.vs/
