@@ -118,8 +118,29 @@ bool visible()
     HWND w = WindowFromPoint(p);
     return w == panel || (w && GetAncestor(w, GA_ROOT) == bar);
 }
+// Use a private, high-resolution timer only during a clock press. Avoid
+// changing the process or system timer resolution. Older systems fall back
+// to a window timer.
+HANDLE dragTimer=nullptr;
+void cancelDragTimer()
+{
+    if (dragTimer) CancelWaitableTimer(dragTimer);
+    KillTimer(panel,7);
+}
+bool startDragTimer()
+{
+    if (dragTimer)
+    {
+        LARGE_INTEGER due{};
+        due.QuadPart=-50000; // relative 5 ms
+        if (SetWaitableTimer(dragTimer,&due,5,nullptr,nullptr,FALSE)) return true;
+    }
+    return SetTimer(panel,7,15,nullptr)!=0;
+}
+void stopTracking();
 void hideClock()
 {
+    stopTracking();
     KillTimer(panel,4);
     KillTimer(panel,5);
     KillTimer(panel,6);
@@ -238,12 +259,14 @@ bool getRows(NativeRows &rows)
 
 struct Surface
 {
-    HDC dc = CreateCompatibleDC(nullptr);
+    HDC dc = nullptr;
     HBITMAP bmp = nullptr;
     HGDIOBJ old = nullptr;
     DWORD *pixels = nullptr;
     bool init(int w, int h)
     {
+        dc=CreateCompatibleDC(nullptr);
+        if (!dc) return false;
         BITMAPINFO bi{};
         bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
         bi.bmiHeader.biWidth = w;
@@ -268,11 +291,25 @@ int brightness(DWORD v)
     return int(((v>>16)&255)*299 + ((v>>8)&255)*587 + (v&255)*114)/1000;
 }
 
-// Keep only the composed glyphs. The sample point is in a transparent margin.
+// Recompose from the original glyphs, never from an already tinted frame.
+static int blendChannel(int pixel,int base,int ink,int bg,int fg)
+{
+    if (base==ink) return bg;
+    int value=bg+int(std::lround(double(pixel-base)*(fg-bg)/(ink-base)));
+    return value<0?0:value>255?255:value;
+}
+
 struct Layer
 {
     RECT rect{};
     DWORD initial=0, current=0;
+    int suffixLeft=0,suffixWidth=0,rowHeight=0;
+    int foreground=255;
+    bool clockCapture=false;
+    bool inside=false;
+    HWND captureWindow=nullptr;
+    DWORD pressedBg=0;
+    int pressedFg=0;
     DWORD *ink=nullptr;
     ~Layer(){delete[] ink;}
     bool commit(HDC dc)
@@ -282,17 +319,112 @@ struct Layer
         BLENDFUNCTION blend{AC_SRC_OVER,0,255,AC_SRC_ALPHA};
         return UpdateLayeredWindow(panel,nullptr,&dest,&size,dc,&src,0,&blend,ULW_ALPHA);
     }
-    void sync()
+    // The screen read can take more than a frame. Submit the native press
+    // response first, then use the real minute pixels for theme correction.
+    void capture(bool down, HWND source)
+    {
+        if (!ink) return;
+        bool light=brightness(initial)>135;
+        if (!down)
+        {
+            cancelDragTimer();
+            captureWindow=nullptr;
+            if (clockCapture) recolor(current,light?24:255);
+            clockCapture=false;
+            return;
+        }
+        if (GetAncestor(source,GA_ROOT)!=bar) return;
+        DWORD pos=GetMessagePos();
+        POINT point{(SHORT)LOWORD(pos),(SHORT)HIWORD(pos)};
+        if (!PtInRect(&button,point)) GetCursorPos(&point);
+        wchar_t active[96]{};
+        GetClassNameW(GetForegroundWindow(),active,96);
+        // CoreWindow can also be an unrelated flyout. Suppress only the
+        // prediction during dismissal, never the native color measurement.
+        bool predict=wcscmp(active,L"Windows.UI.Core.CoreWindow")!=0;
+        clockCapture=PtInRect(&button,point)!=FALSE;
+        if (!clockCapture) { stopTracking(); return; }
+        inside=true;
+        captureWindow=source;
+        pressedBg=current;
+        pressedFg=light?92:205;
+        if (!startDragTimer())
+        {
+            stopTracking();
+            return;
+        }
+        // After dismissal, Windows can leave the pointer over a non-hovered
+        // clock. Only anticipate dimming when the hover tint is present.
+        int tint=brightness(current)-brightness(initial);
+        if (predict && (light ? tint<=-3 : tint>=3))
+            recolor(current,pressedFg);
+    }
+    void track()
+    {
+        if (!clockCapture) { cancelDragTimer(); return; }
+        GUITHREADINFO info{};
+        info.cbSize=sizeof(info);
+        DWORD tid=GetWindowThreadProcessId(captureWindow,nullptr);
+        if (!tid || !GetGUIThreadInfo(tid,&info) || info.hwndCapture!=captureWindow ||
+            !IsWindowVisible(panel) || displayOff)
+        {
+            capture(false,nullptr);
+            return;
+        }
+        POINT p{};
+        if (!GetCursorPos(&p)) return;
+        bool over=PtInRect(&button,p)!=FALSE;
+        if (over==inside) return;
+        inside=over;
+        // Only on a boundary crossing: predict the first frame, then sample
+        // the native minute after the compositor has updated.
+        if (over) recolor(pressedBg,pressedFg);
+        else recolor(initial,brightness(initial)>135?24:255);
+        KillTimer(panel,6);
+        SetTimer(panel,5,16,nullptr);
+    }
+    void sync(bool sampleInk=false)
     {
         if (!ink || displayOff || !IsWindowVisible(panel) || !visible()) return;
-        int w=rect.right-rect.left,h=rect.bottom-rect.top;
+        int w=rect.right-rect.left;
         HDC dc=GetDC(nullptr);
         if (!dc) return;
-        COLORREF c=GetPixel(dc,rect.left+w/2,rect.top);
+        // The colon and minutes remain native and transparent in our layer.
+        // Only a click needs the glyph sample. Idle checks still read one pixel.
+        int next=foreground;
+        COLORREF c=CLR_INVALID;
+        Surface probe;
+        if (sampleInk && clockCapture && suffixWidth>0 && rowHeight>0 && probe.init(suffixWidth,rowHeight) &&
+            BitBlt(probe.dc,0,0,suffixWidth,rowHeight,dc,rect.left+suffixLeft,rect.top,SRCCOPY) &&
+            GdiFlush())
+        {
+            DWORD base=probe.pixels[suffixWidth/2];
+            c=RGB((base>>16)&255,(base>>8)&255,base&255);
+            bool light=brightness(initial)>135;
+            int peak=brightness(base);
+            for (int i=0;i<suffixWidth*rowHeight;++i)
+            {
+                int v=brightness(probe.pixels[i]);
+                if (light ? v<peak : v>peak) peak=v;
+            }
+            if (abs(peak-brightness(base))>=55)
+                next=peak;
+            if (inside && (light ? peak>45 : peak<235) && abs(peak-brightness(base))>=55)
+            {
+                pressedBg=base&0xffffff;
+                pressedFg=peak;
+            }
+        }
+        else c=GetPixel(dc,rect.left+w/2,rect.top);
         ReleaseDC(nullptr,dc);
         if (c==CLR_INVALID) return;
         DWORD bg=RGB(GetBValue(c),GetGValue(c),GetRValue(c));
-        if (bg==current || abs(brightness(bg)-brightness(initial))>35) return;
+        recolor(bg,next);
+    }
+    void recolor(DWORD bg,int next)
+    {
+        if ((bg==current && next==foreground) || abs(brightness(bg)-brightness(initial))>35) return;
+        int w=rect.right-rect.left,h=rect.bottom-rect.top;
         Surface out;
         if (!out.init(w,h)) return;
         int fg=brightness(initial)>135?24:255;
@@ -303,14 +435,20 @@ struct Layer
             for(int shift=0;shift<24;shift+=8)
             {
                 int a=(initial>>shift)&255, b=(bg>>shift)&255, p=(ink[i]>>shift)&255;
-                int adjusted=p+(fg==a?0:(b-a)*(fg-p)/(fg-a));
-                v|=DWORD(adjusted<0?0:adjusted>255?255:adjusted)<<shift;
+                v|=DWORD(blendChannel(p,a,fg,b,next))<<shift;
             }
             out.pixels[i]=v;
         }
-        if (commit(out.dc)) current=bg;
+        if (commit(out.dc)) { current=bg; foreground=next; }
     }
 } layer;
+
+void stopTracking()
+{
+    cancelDragTimer();
+    layer.clockCapture=false;
+    layer.captureWindow=nullptr;
+}
 
 void checkActivity()
 {
@@ -320,7 +458,9 @@ void checkActivity()
     // No cursor coordinates or key states. Wait for the native fade to settle.
     if (GetTickCount()-info.dwTime<120) return;
     sampled=info.dwTime;
-    layer.sync();
+    // A drag can stop inside the same button after crossing a XAML child.
+    // Recheck native ink once after input settles, never on every track tick.
+    layer.sync(layer.clockCapture);
 }
 
 // The source bitmap never leaves this function. Keep only the old glyph
@@ -409,6 +549,10 @@ bool renderText(NativeRows rows, int dpi)
     layer.ink=pixels;
     layer.rect=r;
     layer.current=layer.initial=bg;
+    layer.foreground=level>135?24:255;
+    layer.suffixLeft=stop;
+    layer.suffixWidth=rows.time.right-stop;
+    layer.rowHeight=split;
     if (!layer.commit(output.dc) ||
         !SetWindowPos(panel,HWND_TOPMOST,0,0,0,0,SWP_NOSIZE|SWP_NOMOVE|SWP_NOACTIVATE|SWP_SHOWWINDOW))
         return false;
@@ -473,7 +617,12 @@ void CALLBACK eventHook(HWINEVENTHOOK, DWORD event, HWND w, LONG obj, LONG, DWOR
     if (displayOff) return;
     if (event==EVENT_SYSTEM_CAPTURESTART || event==EVENT_SYSTEM_CAPTUREEND || (event==EVENT_SYSTEM_FOREGROUND && w==bar))
     {
-        if (IsWindowVisible(panel)) SetTimer(panel,5,event==EVENT_SYSTEM_CAPTURESTART ? 32 : 100,nullptr);
+        if (IsWindowVisible(panel))
+        {
+            KillTimer(panel,6);
+            if (event!=EVENT_SYSTEM_FOREGROUND) layer.capture(event==EVENT_SYSTEM_CAPTURESTART,w);
+            SetTimer(panel,5,16,nullptr);
+        }
         if (event!=EVENT_SYSTEM_FOREGROUND) return;
     }
     if (event != EVENT_SYSTEM_FOREGROUND && (obj != OBJID_WINDOW || w != bar))
@@ -521,10 +670,11 @@ LRESULT CALLBACK proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
     switch (m)
     {
     case WM_TIMER:
+        if (wp==7) { layer.track(); return 0; }
         if (wp==4) { checkActivity(); return 0; }
         KillTimer(w, wp);
-        if (wp==5) { layer.sync(); if (IsWindowVisible(panel)) SetTimer(panel,6,110,nullptr); return 0; }
-        if (wp==6) { layer.sync(); return 0; }
+        if (wp==5) { layer.sync(true); if (IsWindowVisible(panel)) SetTimer(panel,6,100,nullptr); return 0; }
+        if (wp==6) { layer.sync(true); return 0; }
         if (wp == 3)
             DestroyWindow(w);
         else
@@ -543,6 +693,11 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, LPWSTR args, int)
     args[wcscspn(args, L" \t")] = 0;
     if (!wcscmp(args, L"/test"))
     {
+        if (blendChannel(255,28,255,37,205)!=205 || blendChannel(28,28,255,37,205)!=37 ||
+            blendChannel(24,240,24,230,92)!=92 || blendChannel(240,240,24,230,92)!=230)
+            return 9;
+        for (int i=28;i<=255;i++)
+            if (blendChannel(i,28,255,28,255)!=i) return 10;
         NativeRows rows;
         if (!parseTime(L"5:03",rows) || rows.hour!=5 || !parseTime(L"00:14:59",rows) ||
             !rows.seconds || parseTime(L"7:66",rows) || parseTime(L"12:01 PM",rows) ||
@@ -618,13 +773,26 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, LPWSTR args, int)
                     : nullptr;
     if (preview && !SetTimer(panel, 3, 12000, nullptr))
         return 7;
+    constexpr DWORD highResolution=0x2; // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+    dragTimer=CreateWaitableTimerExW(nullptr,nullptr,highResolution,TIMER_MODIFY_STATE|SYNCHRONIZE);
     refresh();
-    MSG msg;
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0)
+    MSG msg{};
+    bool running=true;
+    while (running)
     {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
+        DWORD count=dragTimer ? 1 : 0;
+        DWORD result=MsgWaitForMultipleObjectsEx(count,dragTimer ? &dragTimer : nullptr,
+                                                 INFINITE,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+        if (result==WAIT_FAILED) break;
+        if (count && result==WAIT_OBJECT_0) layer.track();
+        while (PeekMessageW(&msg,nullptr,0,0,PM_REMOVE))
+        {
+            if (msg.message==WM_QUIT) { running=false; break; }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
     }
+    if (dragTimer) { CloseHandle(dragTimer); dragTimer=nullptr; }
     if (power)
         UnregisterPowerSettingNotification(power);
     if (move)
