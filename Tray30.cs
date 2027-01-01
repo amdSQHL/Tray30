@@ -130,11 +130,6 @@ class Tray30
     {
         if (FindWindow("Clock30Lite.Panel.1", null) != IntPtr.Zero)
             throw new Exception("任务栏时钟正在运行。");
-        if (File.Exists(exe) && Read(Run, Id) != null)
-        {
-            Process.Start(exe, "/preview");
-            return;
-        }
         string sample = Path.Combine(dir, "Preview.exe");
         Extract(sample);
         Process.Start(sample, "/preview");

@@ -1,4 +1,3 @@
-
 #define _UNICODE
 #define _WIN32_WINNT 0x0A00
 #include <initguid.h>
@@ -92,24 +91,119 @@ bool visible()
     HWND w = WindowFromPoint(p);
     return w == panel || (w && GetAncestor(w, GA_ROOT) == bar);
 }
-void drawLine(HDC dc, RECT line, const wchar_t *text, int height)
+// The panel stays click-through. Only sample button state over the clock.
+enum class Interaction
 {
-    int width = line.right - line.left;
-    for (int size = height; size >= 7; --size)
+    Normal,
+    Hover,
+    Pressed
+};
+Interaction interaction = Interaction::Normal;
+
+void updatePointer()
+{
+    POINT pt{};
+    bool over = IsWindowVisible(panel) && GetCursorPos(&pt) && PtInRect(&area, pt);
+    bool pressed = over && (GetAsyncKeyState(GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON) & 0x8000);
+    auto next = pressed ? Interaction::Pressed : over ? Interaction::Hover : Interaction::Normal;
+    if (next != interaction)
     {
-        HFONT font =
-            CreateFontW(-size, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-        auto prev = SelectObject(dc, font);
-        SIZE sz{};
-        GetTextExtentPoint32W(dc, text, lstrlenW(text), &sz);
-        bool fits = sz.cx <= width || size == 7;
-        if (fits)
-            DrawTextW(dc, text, -1, &line, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        SelectObject(dc, prev);
-        DeleteObject(font);
-        if (fits)
-            break;
+        interaction = next;
+        InvalidateRect(panel, nullptr, FALSE);
     }
+    SetTimer(panel, 4, over ? 32 : 150, nullptr);
+}
+
+void drawLine(HDC dc, RECT line, const wchar_t *text)
+{
+    SIZE sz{};
+    int n = lstrlenW(text);
+    GetTextExtentPoint32W(dc, text, n, &sz);
+    int width = line.right - line.left;
+    // The variable font has proportional digits. Use tabular spacing
+    // for the calendar row when there is room, retaining right alignment.
+    if (wcschr(text, L'/') && sz.cx < width && n < 32)
+    {
+        int dx[32]{};
+        int extra = width - sz.cx;
+        int used = 0;
+        int digitWidth = 0;
+        GetCharWidth32W(dc, L'0', L'0', &digitWidth);
+        for (int i = 0; i < n; ++i)
+        {
+            SIZE glyph{};
+            GetTextExtentPoint32W(dc, text + i, 1, &glyph);
+            dx[i] = glyph.cx;
+            if (i < n - 1 && text[i] != L'/' && dx[i] < digitWidth && extra > 0)
+            {
+                int pad = digitWidth - dx[i];
+                if (pad > extra)
+                    pad = extra;
+                dx[i] += pad;
+                extra -= pad;
+            }
+            if (i == 4 && text[i] == L'/' && extra > 0)
+            {
+                ++dx[i];
+                --extra;
+            }
+            used += dx[i];
+        }
+        if (used <= width)
+        {
+            ExtTextOutW(dc, line.right - used, line.top + (line.bottom - line.top - sz.cy) / 2, 0, nullptr, text, n,
+                        dx);
+            return;
+        }
+    }
+    int state = SaveDC(dc);
+    // Keep the same baseline and height even if yesterday has more digits.
+    if (sz.cx > width && width > 0)
+    {
+        SetGraphicsMode(dc, GM_ADVANCED);
+        XFORM scale = {float(width) / sz.cx, 0, 0, 1, float(line.left), 0};
+        SetWorldTransform(dc, &scale);
+        line.left = 0;
+        line.right = sz.cx;
+    }
+    DrawTextW(dc, text, n, &line, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP);
+    RestoreDC(dc, state);
+}
+
+void paintClock(HDC dc, RECT rc, int dpi)
+{
+    const int mid = rc.bottom / 2, gap = MulDiv(8, dpi, 96);
+    const bool light = GetRValue(bg) * 299 + GetGValue(bg) * 587 + GetBValue(bg) * 114 > 135000;
+    const bool down = interaction == Interaction::Pressed;
+    auto brush = CreateSolidBrush(bg);
+    FillRect(dc, &rc, brush);
+    DeleteObject(brush);
+    if (interaction != Interaction::Normal)
+    {
+        int alpha = down ? 10 : 16;
+        auto tint = [&](int c) { return (c * (255 - alpha) + (light ? 0 : 255) * alpha) / 255; };
+        auto fill = CreateSolidBrush(RGB(tint(GetRValue(bg)), tint(GetGValue(bg)), tint(GetBValue(bg))));
+        auto prev = SelectObject(dc, fill);
+        auto pen = SelectObject(dc, GetStockObject(NULL_PEN));
+        int inset = MulDiv(4, dpi, 96);
+        RoundRect(dc, 0, inset, rc.right + 1, rc.bottom - inset + 1, gap, gap);
+        SelectObject(dc, pen);
+        SelectObject(dc, prev);
+        DeleteObject(fill);
+    }
+    SetBkMode(dc, TRANSPARENT);
+    int c = light ? (down ? 92 : 24) : (down ? 207 : 255);
+    SetTextColor(dc, RGB(c, c, c));
+    auto font = CreateFontW(-MulDiv(12, dpi, 96), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                            ANTIALIASED_QUALITY, 0, L"Segoe UI Variable Text");
+    auto old = SelectObject(dc, font);
+    rc.left += MulDiv(2, dpi, 96);
+    rc.right -= MulDiv(4, dpi, 96);
+    int base = mid - 1;
+    drawLine(dc, {rc.left, base - gap * 2, rc.right + 1, base}, txt);
+    drawLine(dc, {rc.left, base, rc.right, base + gap * 2}, dateText);
+    SelectObject(dc, old);
+    DeleteObject(font);
 }
 void refresh()
 {
@@ -128,6 +222,10 @@ void refresh()
     KillTimer(panel, 1);
     SetTimer(panel, 1, 60000 - t.wSecond * 1000 - t.wMilliseconds + 15, nullptr);
     formatClock(t);
+#ifdef TRAY30_COMPARE
+    GetLocalTime(&t);
+    formatClock(t);
+#endif
     RECT next{};
     if (!locate(next))
     {
@@ -135,8 +233,9 @@ void refresh()
         SetTimer(panel, 1, 10000, nullptr);
         return;
     }
-    if (!EqualRect(&area, &next))
-        ShowWindow(panel, SW_HIDE);
+
+    if (GetWindow(panel, GW_OWNER) != bar)
+        SetWindowLongPtrW(panel, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(bar));
     area = next;
     if (!visible())
     {
@@ -153,31 +252,50 @@ void refresh()
     }
     SetWindowPos(panel, HWND_TOPMOST, area.left, area.top, area.right - area.left, area.bottom - area.top,
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    InvalidateRect(panel, nullptr, FALSE);
+    updatePointer();
+    RedrawWindow(panel, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
 }
 void CALLBACK eventHook(HWINEVENTHOOK, DWORD event, HWND w, LONG obj, LONG, DWORD, DWORD)
 {
-    if (event == EVENT_SYSTEM_FOREGROUND && w != bar && IsWindowVisible(panel) && visible())
+    if (event != EVENT_SYSTEM_FOREGROUND && (obj != OBJID_WINDOW || w != bar))
         return;
-    if (event == EVENT_SYSTEM_FOREGROUND || (obj == OBJID_WINDOW && w == bar))
+    // Explorer raises its own topmost window on both button-down and release.
+    // Never hide while the tray is still underneath the overlay.
+    if (visible() && IsWindowVisible(panel))
     {
-        if (!visible() || w == bar)
-            ShowWindow(panel, SW_HIDE);
-        SetTimer(panel, 2, 220, nullptr);
+        if (w == bar)
+            SetWindowPos(panel, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
+        updatePointer();
+        if (event == EVENT_SYSTEM_FOREGROUND)
+            return;
     }
+    else if (!visible())
+    {
+        ShowWindow(panel, SW_HIDE);
+    }
+    SetTimer(panel, 2, 100, nullptr);
 }
 LRESULT CALLBACK proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
 {
     if (m == restartMsg || m == WM_DISPLAYCHANGE || m == WM_SETTINGCHANGE || m == WM_TIMECHANGE ||
         m == WM_POWERBROADCAST || m == WM_DPICHANGED)
     {
-        ShowWindow(w, SW_HIDE);
-        SetTimer(w, 2, 400, nullptr);
+        if (m == restartMsg || m == WM_DISPLAYCHANGE)
+            ShowWindow(w, SW_HIDE);
+        SetTimer(w, 2, 120, nullptr);
         return TRUE;
     }
     switch (m)
     {
     case WM_TIMER:
+        if (wp == 4)
+        {
+            if (IsWindowVisible(w))
+                updatePointer();
+            else
+                KillTimer(w, 4);
+            return 0;
+        }
         KillTimer(w, wp);
         if (wp == 3)
             DestroyWindow(w);
@@ -191,17 +309,14 @@ LRESULT CALLBACK proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
         HDC dc = BeginPaint(w, &ps);
         RECT rc;
         GetClientRect(w, &rc);
-        HBRUSH brush = CreateSolidBrush(bg);
-        FillRect(dc, &rc, brush);
-        DeleteObject(brush);
-        SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, GetRValue(bg) * 299 + GetGValue(bg) * 587 + GetBValue(bg) * 114 > 135000 ? RGB(20, 20, 20)
-                                                                                                  : RGB(255, 255, 255));
-        int dpi = GetDpiForWindow(w), mid = rc.bottom / 2, ht = MulDiv(12, dpi, 96), gap = MulDiv(8, dpi, 96);
-        rc.left += 2;
-        rc.right -= MulDiv(4, dpi, 96);
-        drawLine(dc, {rc.left, mid - gap * 2, rc.right, mid}, txt, ht);
-        drawLine(dc, {rc.left, mid, rc.right, mid + gap * 2}, dateText, ht);
+        HDC buffer = CreateCompatibleDC(dc);
+        HBITMAP bitmap = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+        auto old = SelectObject(buffer, bitmap);
+        paintClock(buffer, rc, GetDpiForWindow(w));
+        BitBlt(dc, 0, 0, rc.right, rc.bottom, buffer, 0, 0, SRCCOPY);
+        SelectObject(buffer, old);
+        DeleteObject(bitmap);
+        DeleteDC(buffer);
         EndPaint(w, &ps);
         return 0;
     }
@@ -254,8 +369,9 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, LPWSTR args, int)
     wc.hInstance = h;
     wc.lpszClassName = cls;
     RegisterClassW(&wc);
+    bar = FindWindowW(L"Shell_TrayWnd", nullptr);
     panel = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOPMOST,
-                            cls, L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, h, nullptr);
+                            cls, L"", WS_POPUP, 0, 0, 0, 0, bar, nullptr, h, nullptr);
     if (!panel)
         return 3;
     SetLayeredWindowAttributes(panel, 0, 255, LWA_ALPHA);
