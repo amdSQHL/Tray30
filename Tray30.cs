@@ -126,13 +126,13 @@ class Tray30
             }
         }
     }
-    static void Preview()
+    static Process Preview()
     {
         if (FindWindow("Clock30Lite.Panel.1", null) != IntPtr.Zero)
             throw new Exception("任务栏时钟正在运行。");
         string sample = Path.Combine(dir, "Preview.exe");
         Extract(sample);
-        Process.Start(sample, "/preview");
+        return Process.Start(sample, "/preview");
     }
     static void Line(Form f, string text, int top, int sz, Color col)
     {
@@ -150,7 +150,7 @@ class Tray30
                 Disable();
                 return 0;
             }
-            var f = new Form { Text = "30 小时制  ·  任务栏版",
+            var f = new Form { Text = "30 小时制  ·  文字版",
                                ClientSize = new Size(506, 307),
                                StartPosition = FormStartPosition.CenterScreen,
                                FormBorderStyle = FormBorderStyle.FixedDialog,
@@ -160,7 +160,7 @@ class Tray30
             Color ink = Color.FromArgb(28, 43, 62), teal = Color.FromArgb(0, 105, 97);
             Line(f, "早上 6 点换日", 20, 18, ink);
             Line(f, "1 月 2 日  05:59    →    1 月 1 日  29:59", 67, 13, teal);
-            Line(f, "仅在凌晨覆盖主屏任务栏时钟，6 点自动退出。", 113, 10, ink);
+            Line(f, "凌晨仅转换主屏时钟的小时和日期，6 点自动退出。", 113, 10, ink);
             Line(f, "保留原生点击功能，不改系统日期、时间和区域格式。", 140, 10, ink);
             Label state = new Label { Location = new Point(24, 255), Size = new Size(464, 45),
                                       Font = new Font("Microsoft YaHei UI", 10), ForeColor = teal };
@@ -189,8 +189,19 @@ class Tray30
                         }
                         else if (index == 1)
                         {
-                            Preview();
-                            state.Text = "正模拟前一天 29:59，12 秒后自动结束。";
+                            var test = Preview();
+                            var check = new Timer { Interval = 400 };
+                            string message = "预览 29 点，分钟沿用系统，12 秒后结束。";
+                            check.Tick += delegate {
+                                if (!test.HasExited) return;
+                                check.Stop();
+                                if (state.Text == message)
+                                    state.Text = test.ExitCode == 0 ? "预览已结束。" : "无法识别时钟，请检查主屏是否使用双行 24 小时制。";
+                                test.Dispose();
+                                check.Dispose();
+                            };
+                            check.Start();
+                            state.Text = message;
                         }
                         else
                         {

@@ -1,6 +1,9 @@
 #define _UNICODE
 #define _WIN32_WINNT 0x0A00
 #include <cmath>
+#include <new>
+#include <windows.h>
+#include <dwmapi.h>
 #include <dwrite_1.h>
 #include <initguid.h>
 #include <stdio.h>
@@ -11,11 +14,16 @@
 template <class T> struct Ptr
 {
     T *p = nullptr;
-    ~Ptr()
+    void reset(T *next = nullptr)
     {
         if (p)
             p->Release();
+        p = next;
     }
+    ~Ptr() { reset(); }
+    Ptr() = default;
+    Ptr(const Ptr &) = delete;
+    Ptr &operator=(const Ptr &) = delete;
     T *operator->()
     {
         return p;
@@ -23,9 +31,11 @@ template <class T> struct Ptr
 };
 const wchar_t *cls = L"Clock30Lite.Panel.1";
 HWND panel, bar;
-RECT area, button;
-COLORREF bg;
+RECT button;
 bool preview = false;
+bool shown = false;
+bool displayOff = false;
+Ptr<IUIAutomationElement> *clockElement;
 UINT restartMsg;
 wchar_t txt[20], dateText[32];
 void formatClock(SYSTEMTIME t)
@@ -48,12 +58,29 @@ void formatClock(SYSTEMTIME t)
     swprintf(txt, 20, L"%02d:%02d", h, t.wMinute);
     swprintf(dateText, 32, L"%d/%d/%d", t.wYear, t.wMonth, t.wDay);
 }
+bool readClock(IUIAutomationElement *e, const RECT &br, RECT &r)
+{
+    BSTR s = nullptr;
+    HRESULT hr = e->get_CurrentName(&s);
+    bool match = SUCCEEDED(hr) && s && (wcschr(s, L':') || wcsstr(s, L"时钟") || wcsstr(s, L"Clock"));
+    SysFreeString(s);
+    return match && SUCCEEDED(e->get_CurrentBoundingRectangle(&r)) && r.right - r.left >= 36 &&
+           r.right - r.left < 400 && r.top >= br.top && r.bottom <= br.bottom && r.right <= br.right &&
+           r.left >= br.left && r.bottom - r.top >= 30;
+}
 bool locate(RECT &r)
 {
-    bar = FindWindowW(L"Shell_TrayWnd", nullptr);
+    HWND current = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (current != bar)
+        clockElement->reset();
+    bar = current;
     RECT br;
     if (!bar || !GetWindowRect(bar, &br))
         return false;
+    // Keep only the element identity. Never reuse a rectangle from a previous minute.
+    if (clockElement->p && readClock(clockElement->p, br, r))
+        return true;
+    clockElement->reset();
     Ptr<IUIAutomation> a;
     Ptr<IUIAutomationElement> root;
     Ptr<IUIAutomationCondition> c;
@@ -76,44 +103,27 @@ bool locate(RECT &r)
         Ptr<IUIAutomationElement> e;
         if (FAILED(list->GetElement(i, &e.p)) || !e.p)
             continue;
-        BSTR s = nullptr;
-        e->get_CurrentName(&s);
-        bool match = s && (wcschr(s, L':') || wcsstr(s, L"时钟") || wcsstr(s, L"Clock"));
-        SysFreeString(s);
-        if (match && SUCCEEDED(e->get_CurrentBoundingRectangle(&r)) && r.right - r.left >= 36 &&
-            r.right - r.left < 400 && r.top >= br.top && r.bottom <= br.bottom && r.right <= br.right &&
-            r.left >= br.left && r.bottom - r.top >= 30)
+        if (readClock(e.p, br, r))
+        {
+            clockElement->reset(e.p);
+            e.p = nullptr;
             return true;
+        }
     }
     return false;
 }
 bool visible()
 {
-    POINT p = {(area.left + area.right) / 2, (area.top + area.bottom) / 2};
+    POINT p = {(button.left + button.right) / 2, (button.top + button.bottom) / 2};
     HWND w = WindowFromPoint(p);
     return w == panel || (w && GetAncestor(w, GA_ROOT) == bar);
 }
-// The panel stays click-through. Only sample button state over the clock.
-enum class Interaction
+void hideClock()
 {
-    Normal,
-    Hover,
-    Pressed
-};
-Interaction interaction = Interaction::Normal;
-
-void updatePointer()
-{
-    POINT pt{};
-    bool over = IsWindowVisible(panel) && GetCursorPos(&pt) && PtInRect(&button, pt);
-    bool pressed = over && (GetAsyncKeyState(GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON) & 0x8000);
-    auto next = pressed ? Interaction::Pressed : over ? Interaction::Hover : Interaction::Normal;
-    if (next != interaction)
-    {
-        interaction = next;
-        InvalidateRect(panel, nullptr, FALSE);
-    }
-    SetTimer(panel, 4, over ? 32 : 150, nullptr);
+    KillTimer(panel,4);
+    KillTimer(panel,5);
+    KillTimer(panel,6);
+    ShowWindow(panel,SW_HIDE);
 }
 
 // DirectWrite uses fractional advances. Rounding each glyph to a pixel
@@ -172,181 +182,300 @@ struct TextLine
         }
         run = {face, em, n, ids, advances, nullptr, FALSE, 0};
     }
-    void draw(IDWriteBitmapRenderTarget *rt, float right, float baseline, COLORREF color)
+    bool draw(IDWriteBitmapRenderTarget *rt, float right, float baseline, COLORREF color)
     {
-        rt->DrawGlyphRun(right - width, baseline, DWRITE_MEASURING_MODE_NATURAL, &run, style->params.p, color, nullptr);
+        return SUCCEEDED(rt->DrawGlyphRun(right - width, baseline, DWRITE_MEASURING_MODE_NATURAL, &run, style->params.p, color, nullptr));
     }
 };
-TextLine clockLine, calendarLine;
-int rightPad, timePad;
-
-// Check the narrow strip immediately left of the clock before widening it.
-// Keep the sample in memory only and leave neighboring tray icons untouched.
-int freeSpace(RECT r, int wanted)
+struct NativeRows
 {
-    if (wanted <= 0)
-        return 0;
-    int h = r.bottom - r.top;
-    HDC screen = GetDC(nullptr), copy = CreateCompatibleDC(screen);
-    HBITMAP bits = CreateCompatibleBitmap(screen, wanted, h);
-    auto old = SelectObject(copy, bits);
-    int safe = 0;
-    if (BitBlt(copy, 0, 0, wanted, h, screen, r.left - wanted, r.top, SRCCOPY))
+    RECT time{}, date{};
+    bool seconds = false;
+    int hour = -1;
+};
+
+bool parseTime(const wchar_t *s, NativeRows &rows)
+{
+    if (!s) return false;
+    int n = lstrlenW(s);
+    if (n < 4 || n > 8) return false;
+    int i = s[1] == L':' ? 1 : 2;
+    if (s[i] != L':' || (n != i + 3 && n != i + 6)) return false;
+    rows.seconds = n == i + 6;
+    for (int k = 0; k < n; ++k)
     {
-        for (int x = wanted - 1; x >= 0; --x)
+        if (k == i || k == i + 3) { if (s[k] != L':') return false; }
+        else if (s[k] < L'0' || s[k] > L'9') return false;
+    }
+    rows.hour = i == 1 ? s[0]-L'0' : (s[0]-L'0')*10+s[1]-L'0';
+    return rows.hour < 24 && s[i+1] < L'6' && (!rows.seconds || s[i+4] < L'6');
+}
+
+bool getRows(NativeRows &rows)
+{
+    Ptr<IUIAutomation> a;
+    Ptr<IUIAutomationTreeWalker> walk;
+    Ptr<IUIAutomationElement> first, second;
+    if (!clockElement->p ||
+        FAILED(CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_IUIAutomation, (void **)&a.p)) ||
+        FAILED(a->get_RawViewWalker(&walk.p)) || !walk.p ||
+        FAILED(walk->GetFirstChildElement(clockElement->p, &first.p)) || !first.p ||
+        FAILED(walk->GetNextSiblingElement(first.p, &second.p)) || !second.p) return false;
+    auto row = [](IUIAutomationElement *e, RECT &r) {
+        CONTROLTYPEID kind = 0;
+        return SUCCEEDED(e->get_CurrentControlType(&kind)) && kind == UIA_TextControlTypeId &&
+            SUCCEEDED(e->get_CurrentBoundingRectangle(&r)) && r.left >= button.left &&
+            r.right <= button.right && r.top >= button.top && r.bottom <= button.bottom &&
+            r.right-r.left >= 20 && r.bottom-r.top >= 10;
+    };
+    if (!row(first.p, rows.time) || !row(second.p, rows.date) || rows.time.bottom > rows.date.top+1)
+        return false;
+    BSTR s = nullptr;
+    bool valid = SUCCEEDED(first->get_CurrentName(&s)) && parseTime(s, rows);
+    SysFreeString(s);
+    return valid;
+}
+
+struct Surface
+{
+    HDC dc = CreateCompatibleDC(nullptr);
+    HBITMAP bmp = nullptr;
+    HGDIOBJ old = nullptr;
+    DWORD *pixels = nullptr;
+    bool init(int w, int h)
+    {
+        BITMAPINFO bi{};
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = w;
+        bi.bmiHeader.biHeight = -h;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bmp = CreateDIBSection(dc,&bi,DIB_RGB_COLORS,(void**)&pixels,nullptr,0);
+        if (!dc || !bmp || !pixels) return false;
+        old = SelectObject(dc,bmp);
+        return old != nullptr;
+    }
+    ~Surface()
+    {
+        if (old) SelectObject(dc,old);
+        if (bmp) DeleteObject(bmp);
+        if (dc) DeleteDC(dc);
+    }
+};
+
+int brightness(DWORD v)
+{
+    return int(((v>>16)&255)*299 + ((v>>8)&255)*587 + (v&255)*114)/1000;
+}
+
+// Keep only the composed glyphs. The sample point is in a transparent margin.
+struct Layer
+{
+    RECT rect{};
+    DWORD initial=0, current=0;
+    DWORD *ink=nullptr;
+    ~Layer(){delete[] ink;}
+    bool commit(HDC dc)
+    {
+        POINT dest{rect.left, rect.top}, src{};
+        SIZE size{rect.right-rect.left,rect.bottom-rect.top};
+        BLENDFUNCTION blend{AC_SRC_OVER,0,255,AC_SRC_ALPHA};
+        return UpdateLayeredWindow(panel,nullptr,&dest,&size,dc,&src,0,&blend,ULW_ALPHA);
+    }
+    void sync()
+    {
+        if (!ink || displayOff || !IsWindowVisible(panel) || !visible()) return;
+        int w=rect.right-rect.left,h=rect.bottom-rect.top;
+        HDC dc=GetDC(nullptr);
+        if (!dc) return;
+        COLORREF c=GetPixel(dc,rect.left+w/2,rect.top);
+        ReleaseDC(nullptr,dc);
+        if (c==CLR_INVALID) return;
+        DWORD bg=RGB(GetBValue(c),GetGValue(c),GetRValue(c));
+        if (bg==current || abs(brightness(bg)-brightness(initial))>35) return;
+        Surface out;
+        if (!out.init(w,h)) return;
+        int fg=brightness(initial)>135?24:255;
+        for(int i=0;i<w*h;++i)
         {
-            bool clear = true;
-            for (int y = 0; y < h; y++)
+            if (!ink[i]) {out.pixels[i]=0; continue;}
+            DWORD v=0xff000000;
+            for(int shift=0;shift<24;shift+=8)
             {
-                COLORREF v = GetPixel(copy, x, y);
-                if (v == CLR_INVALID || abs(int(GetRValue(v)) - GetRValue(bg)) > 30 ||
-                    abs(int(GetGValue(v)) - GetGValue(bg)) > 30 || abs(int(GetBValue(v)) - GetBValue(bg)) > 30)
-                {
-                    clear = false;
-                    break;
-                }
+                int a=(initial>>shift)&255, b=(bg>>shift)&255, p=(ink[i]>>shift)&255;
+                int adjusted=p+(fg==a?0:(b-a)*(fg-p)/(fg-a));
+                v|=DWORD(adjusted<0?0:adjusted>255?255:adjusted)<<shift;
             }
-            if (!clear)
-                break;
-            ++safe;
+            out.pixels[i]=v;
         }
+        if (commit(out.dc)) current=bg;
     }
-    SelectObject(copy, old);
-    DeleteObject(bits);
-    DeleteDC(copy);
-    ReleaseDC(nullptr, screen);
-    return safe;
+} layer;
+
+void checkActivity()
+{
+    static DWORD sampled=0;
+    LASTINPUTINFO info{sizeof(info),0};
+    if (!GetLastInputInfo(&info) || info.dwTime==sampled) return;
+    // No cursor coordinates or key states. Wait for the native fade to settle.
+    if (GetTickCount()-info.dwTime<120) return;
+    sampled=info.dwTime;
+    layer.sync();
 }
 
-void layout(RECT &r, int dpi)
+// The source bitmap never leaves this function. Keep only the old glyph
+// footprints and the new ink; all other pixels are fully transparent.
+bool renderText(NativeRows rows, int dpi)
 {
-    float em = 12.f * dpi / 96.f;
-    clockLine.set(txt, em);
-    calendarLine.set(dateText, em);
-    // Keep fractional glyph positions but snap the right edge to a device pixel.
-    timePad = rightPad = MulDiv(10, dpi, 288);
-    // Leave the original top separator and outer taskbar margins exposed.
-    int inset = MulDiv(4, dpi, 96);
-    r.top += inset;
-    r.bottom -= inset;
-    int width = r.right - r.left;
-    int need = int(ceilf(calendarLine.width)) + rightPad + MulDiv(1, dpi, 96) - width;
-    int limit = MulDiv(12, dpi, 96);
-    if (need > limit)
-        need = limit;
-    static RECT last{};
-    static int spare = 0;
-    if (!EqualRect(&r, &last) || !IsWindowVisible(panel))
+    RECT r{button.left,rows.time.top,button.right,rows.date.bottom};
+    int w = r.right-r.left, h = r.bottom-r.top;
+    if (w<32 || w>400 || h<20 || h>240 || dpi<72 || dpi>480) return false;
+    OffsetRect(&rows.time,-r.left,-r.top);
+    OffsetRect(&rows.date,-r.left,-r.top);
+    int split = rows.date.top;
+    float em = 12.f*dpi/96.f;
+    TextLine suffix, hours, date;
+    suffix.set(rows.seconds ? L":00:00" : L":00",em);
+    wchar_t digits[] = {txt[0],txt[1],0};
+    hours.set(digits,em);
+    date.set(dateText,em);
+    int pad = MulDiv(2,dpi,96);
+    float available = float(rows.date.right-pad);
+    if (date.width > available)
     {
-        spare = freeSpace(r, need);
-        last = r;
+        auto value = available < date.width * 0.80f ? dateText+2 : dateText;
+        date.set(value,em);
+        if (date.width > available) date.set(value,em * available/date.width);
     }
-    if (need > 0)
-    {
-        r.left -= spare < need ? spare : need;
-        // A wider button has a slightly different trailing inset in Explorer.
-        if (spare > 0)
-            timePad = rightPad = MulDiv(8, dpi, 288);
-    }
-    int available = r.right - r.left;
-    if (calendarLine.width + rightPad + 1 > available)
-        rightPad = 1;
-    // A compact taskbar may have no free space. Keep full-sized, unscaled
-    // glyphs and use a shorter year before resorting to month/day.
-    if (calendarLine.width + rightPad + 1 > available)
-        calendarLine.set(dateText + 2, em);
-    if (calendarLine.width + rightPad + 1 > available)
-        calendarLine.set(dateText + 5, em);
-}
+    if (date.width > available+0.5f || available <= 0) return false;
+    float boundary = rows.time.right-suffix.width;
+    int stop = int(std::round(boundary));
+    int start = int(std::floor(boundary-hours.width))-1;
+    if (start < 0 || stop >= w || stop <= start || split<1 || split>=h) return false;
 
-void paintClock(HDC dc, RECT rc, int dpi)
-{
+    bool reuse = IsWindowVisible(panel) && layer.ink && EqualRect(&r,&layer.rect);
+    Surface native, output;
+    if (!native.init(w,h) || !output.init(w,h)) return false;
+    HDC screen = GetDC(nullptr);
+    if (!screen) return false;
+    bool captured = BitBlt(native.dc,0,0,w,h,screen,r.left,r.top,SRCCOPY);
+    ReleaseDC(nullptr,screen);
+    if (!captured || !GdiFlush()) return false;
+    DWORD bg = native.pixels[w/2] & 0xffffff;
+    int level = brightness(bg);
     Ptr<IDWriteBitmapRenderTarget> rt;
-    if (FAILED(style->interop->CreateBitmapRenderTarget(dc, rc.right, rc.bottom, &rt.p)))
-        return;
+    if (FAILED(style->interop->CreateBitmapRenderTarget(output.dc,w,h,&rt.p))) return false;
     Ptr<IDWriteBitmapRenderTarget1> aa;
-    if (SUCCEEDED(rt->QueryInterface(__uuidof(IDWriteBitmapRenderTarget1), reinterpret_cast<void **>(&aa.p))))
+    if (SUCCEEDED(rt->QueryInterface(__uuidof(IDWriteBitmapRenderTarget1), (void**)&aa.p)))
         aa->SetTextAntialiasMode(DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE);
     rt->SetPixelsPerDip(1);
-    HDC target = rt->GetMemoryDC();
-    const bool light = GetRValue(bg) * 299 + GetGValue(bg) * 587 + GetBValue(bg) * 114 > 135000;
-    bool down = interaction == Interaction::Pressed;
-    auto brush = CreateSolidBrush(bg);
-    FillRect(target, &rc, brush);
-    DeleteObject(brush);
-    if (interaction != Interaction::Normal)
+    HDC canvas = rt->GetMemoryDC();
+    RECT rc{0,0,w,h};
+    SetDCBrushColor(canvas,RGB((bg>>16)&255,(bg>>8)&255,bg&255));
+    if (!FillRect(canvas,&rc,(HBRUSH)GetStockObject(DC_BRUSH))) return false;
+    COLORREF ink = level > 135 ? RGB(24,24,24) : RGB(255,255,255);
+    int base = (button.top+button.bottom)/2-r.top;
+    if (!hours.draw(rt.p,boundary,base-MulDiv(4,dpi,96),ink) ||
+        !date.draw(rt.p,float(rows.date.right),base+MulDiv(12,dpi,96),ink)) return false;
+    if (!BitBlt(output.dc,0,0,w,h,canvas,0,0,SRCCOPY) || !GdiFlush()) return false;
+    int oldHour=0,oldDate=0,newHour=0,newDate=0;
+    for (int y=0;y<h;++y)
+    for (int x=0;x<w;++x)
     {
-        int alpha = down ? 10 : 15;
-        auto tint = [&](int c) { return (c * (255 - alpha) + (light ? 0 : 255) * alpha) / 255; };
-        auto fill = CreateSolidBrush(RGB(tint(GetRValue(bg)), tint(GetGValue(bg)), tint(GetBValue(bg))));
-        auto prev = SelectObject(target, fill);
-        auto pen = SelectObject(target, GetStockObject(NULL_PEN));
-        int diameter = MulDiv(8, dpi, 96);
-        // The right-hand corner belongs to the native clock/notification group.
-        RoundRect(target, 0, 0, rc.right + diameter / 2 + 1, rc.bottom + 1, diameter, diameter);
-        SelectObject(target, pen);
-        SelectObject(target, prev);
-        DeleteObject(fill);
+        int i=y*w+x;
+        DWORD &v=output.pixels[i];
+        bool top=y<split;
+        if ((top && (x<start || x>=stop)) || (!top && (x<1 || x>=rows.date.right+1)))
+        {
+            v=0;
+            continue;
+        }
+        int contrast=abs(brightness(native.pixels[i])-level);
+        if (contrast>70) ++(top ? oldHour : oldDate);
+        if (abs(brightness(v)-level)>70) ++(top ? newHour : newDate);
+        // The native units digit can change a frame before the hour callback.
+        // Keep that narrow cell covered until the atomic bitmap swap.
+        bool units=top && x>=stop-int(ceilf(em*0.56f))-1 &&
+            y>=base-MulDiv(14,dpi,96) && y<=base-MulDiv(3,dpi,96);
+        if (contrast>4 || (v&0xffffff)!=bg || units || (reuse && layer.ink[i])) v|=0xff000000;
+        else v=0;
     }
-    int c = light ? (down ? 92 : 24) : (down ? 207 : 255);
-    float mid = rc.bottom / 2.f;
-    clockLine.draw(rt.p, rc.right - timePad, mid - MulDiv(4, dpi, 96), RGB(c, c, c));
-    calendarLine.draw(rt.p, rc.right - rightPad, mid + MulDiv(12, dpi, 96), RGB(c, c, c));
-    BitBlt(dc, 0, 0, rc.right, rc.bottom, target, 0, 0, SRCCOPY);
+    if (oldHour<4 || oldDate<8 || newHour<6 || newDate<8 ||
+        oldHour>int(em*em*1.4f) || oldDate>w*(h-split)/2) return false;
+    DWORD *pixels=new(std::nothrow) DWORD[w*h];
+    if (!pixels) return false;
+    memcpy(pixels,output.pixels,w*h*sizeof(DWORD));
+    delete[] layer.ink;
+    layer.ink=pixels;
+    layer.rect=r;
+    layer.current=layer.initial=bg;
+    if (!layer.commit(output.dc) ||
+        !SetWindowPos(panel,HWND_TOPMOST,0,0,0,0,SWP_NOSIZE|SWP_NOMOVE|SWP_NOACTIVATE|SWP_SHOWWINDOW))
+        return false;
+    SetTimer(panel,4,500,nullptr);
+    return true;
 }
-void refresh()
+
+void refresh(bool minuteTick = false)
 {
     SYSTEMTIME t;
     GetLocalTime(&t);
-    if (preview)
+    int actual = t.wHour;
+    if (preview) t.wHour = 5;
+    if (t.wHour >= 6) { DestroyWindow(panel); return; }
+    KillTimer(panel,1);
+    if (displayOff)
     {
-        t.wHour = 5;
-        t.wMinute = 59;
-    }
-    if (t.wHour >= 6)
-    {
-        DestroyWindow(panel);
+        if (!preview)
+            SetTimer(panel,1,((6-t.wHour)*3600-t.wMinute*60-t.wSecond)*1000-t.wMilliseconds+15,nullptr);
         return;
     }
-    KillTimer(panel, 1);
-    SetTimer(panel, 1, 60000 - t.wSecond * 1000 - t.wMilliseconds + 15, nullptr);
+    UINT wait = 60000 - t.wSecond*1000 - t.wMilliseconds;
+    SetTimer(panel,1,wait + (t.wMinute==59 && t.wHour==5 ? 15 : 750),nullptr);
     formatClock(t);
-#ifdef TRAY30_COMPARE
-    GetLocalTime(&t);
-    formatClock(t);
-#endif
+    static int failures=0;
+    auto retry=[]() {
+        hideClock();
+        if (++failures<=2 && IsWindow(panel)) SetTimer(panel,2,1800,nullptr);
+    };
     RECT next{};
-    if (!locate(next))
-    {
-        ShowWindow(panel, SW_HIDE);
-        SetTimer(panel, 1, 10000, nullptr);
+    if (!locate(next)) { retry(); return; }
+    if (GetWindow(panel,GW_OWNER)!=bar)
+        SetWindowLongPtrW(panel,GWLP_HWNDPARENT,reinterpret_cast<LONG_PTR>(bar));
+    static int displayed=-1, lastDpi=0;
+    static wchar_t lastDate[32]{};
+    static NativeRows previous{};
+    int dpi=GetDpiForWindow(bar);
+    bool same=minuteTick && IsWindowVisible(panel) && displayed==actual && lastDpi==dpi &&
+              EqualRect(&button,&next) && !wcscmp(dateText,lastDate);
+    button=next;
+    if (!visible()) { hideClock(); return; }
+    if (same) return;
+    NativeRows rows;
+    if (!getRows(rows) || rows.hour!=actual) { retry(); return; }
+    if (IsWindowVisible(panel) && displayed==actual && lastDpi==dpi &&
+        !wcscmp(dateText,lastDate) && EqualRect(&previous.time,&rows.time) &&
+        EqualRect(&previous.date,&rows.date) && previous.seconds==rows.seconds)
         return;
-    }
-
-    if (GetWindow(panel, GW_OWNER) != bar)
-        SetWindowLongPtrW(panel, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(bar));
-    button = area = next;
-    if (!visible())
-    {
-        ShowWindow(panel, SW_HIDE);
-        return;
-    }
-    if (!IsWindowVisible(panel))
-    {
-        HDC screen = GetDC(nullptr);
-        bg = GetPixel(screen, area.left + 2, area.top + MulDiv(3, GetDpiForWindow(bar), 96));
-        ReleaseDC(nullptr, screen);
-        if (bg == CLR_INVALID)
-            bg = RGB(32, 32, 32);
-    }
-    layout(area, GetDpiForWindow(bar));
-    SetWindowPos(panel, HWND_TOPMOST, area.left, area.top, area.right - area.left, area.bottom - area.top,
-                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    updatePointer();
-    RedrawWindow(panel, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+    if (IsWindowVisible(panel) && (!EqualRect(&previous.time,&rows.time) ||
+        !EqualRect(&previous.date,&rows.date) || previous.seconds!=rows.seconds || lastDpi!=dpi))
+    { hideClock(); DwmFlush(); }
+    if (!visible() || !renderText(rows,dpi)) { retry(); return; }
+    previous=rows;
+    failures=0;
+    shown=true;
+    displayed=actual;
+    lastDpi=dpi;
+    wcscpy(lastDate,dateText);
 }
 void CALLBACK eventHook(HWINEVENTHOOK, DWORD event, HWND w, LONG obj, LONG, DWORD, DWORD)
 {
+    if (displayOff) return;
+    if (event==EVENT_SYSTEM_CAPTURESTART || event==EVENT_SYSTEM_CAPTUREEND || (event==EVENT_SYSTEM_FOREGROUND && w==bar))
+    {
+        if (IsWindowVisible(panel)) SetTimer(panel,5,event==EVENT_SYSTEM_CAPTURESTART ? 32 : 100,nullptr);
+        if (event!=EVENT_SYSTEM_FOREGROUND) return;
+    }
     if (event != EVENT_SYSTEM_FOREGROUND && (obj != OBJID_WINDOW || w != bar))
         return;
     // Explorer raises its own topmost window on both button-down and release.
@@ -355,54 +484,54 @@ void CALLBACK eventHook(HWINEVENTHOOK, DWORD event, HWND w, LONG obj, LONG, DWOR
     {
         if (w == bar)
             SetWindowPos(panel, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
-        updatePointer();
+
         if (event == EVENT_SYSTEM_FOREGROUND)
             return;
     }
     else if (!visible())
     {
-        ShowWindow(panel, SW_HIDE);
+        hideClock();
     }
     SetTimer(panel, 2, 100, nullptr);
 }
 LRESULT CALLBACK proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
 {
+    if (m == WM_POWERBROADCAST && wp == PBT_POWERSETTINGCHANGE && lp)
+    {
+        auto power = reinterpret_cast<const POWERBROADCAST_SETTING *>(lp);
+        if (IsEqualGUID(power->PowerSetting, GUID_SESSION_DISPLAY_STATUS) && power->DataLength == sizeof(DWORD))
+        {
+            DWORD state;
+            memcpy(&state, power->Data, sizeof(state));
+            displayOff = state == 0;
+            if (displayOff) hideClock();
+        }
+    }
     if (m == restartMsg || m == WM_DISPLAYCHANGE || m == WM_SETTINGCHANGE || m == WM_TIMECHANGE ||
         m == WM_POWERBROADCAST || m == WM_DPICHANGED)
     {
-        if (m == restartMsg || m == WM_DISPLAYCHANGE)
-            ShowWindow(w, SW_HIDE);
+        if (m == restartMsg || m == WM_DISPLAYCHANGE || m == WM_DPICHANGED || m == WM_SETTINGCHANGE)
+        {
+            hideClock();
+            clockElement->reset();
+        }
         SetTimer(w, 2, 120, nullptr);
         return TRUE;
     }
     switch (m)
     {
     case WM_TIMER:
-        if (wp == 4)
-        {
-            if (IsWindowVisible(w))
-                updatePointer();
-            else
-                KillTimer(w, 4);
-            return 0;
-        }
+        if (wp==4) { checkActivity(); return 0; }
         KillTimer(w, wp);
+        if (wp==5) { layer.sync(); if (IsWindowVisible(panel)) SetTimer(panel,6,110,nullptr); return 0; }
+        if (wp==6) { layer.sync(); return 0; }
         if (wp == 3)
             DestroyWindow(w);
         else
-            refresh();
+            refresh(wp == 1);
         return 0;
     case WM_NCHITTEST:
         return HTTRANSPARENT;
-    case WM_PAINT: {
-        PAINTSTRUCT ps;
-        HDC dc = BeginPaint(w, &ps);
-        RECT rc;
-        GetClientRect(w, &rc);
-        paintClock(dc, rc, GetDpiForWindow(w));
-        EndPaint(w, &ps);
-        return 0;
-    }
     case WM_DESTROY:
         PostQuitMessage(0);
         return 0;
@@ -414,6 +543,10 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, LPWSTR args, int)
     args[wcscspn(args, L" \t")] = 0;
     if (!wcscmp(args, L"/test"))
     {
+        NativeRows rows;
+        if (!parseTime(L"5:03",rows) || rows.hour!=5 || !parseTime(L"00:14:59",rows) ||
+            !rows.seconds || parseTime(L"7:66",rows) || parseTime(L"12:01 PM",rows) ||
+            parseTime(L"24:01",rows) || parseTime(L"01:00:60",rows)) return 6;
         for (int i = 0; i < 1440; i++)
         {
             SYSTEMTIME day{2026, 5, 0, 1, WORD(i / 60), WORD(i % 60), 0, 0};
@@ -453,6 +586,8 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, LPWSTR args, int)
             CoUninitialize();
         }
     } apartment;
+    Ptr<IUIAutomationElement> cache;
+    clockElement = &cache;
     Typography typography;
     style = &typography;
     if (!style->init())
@@ -468,18 +603,21 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, LPWSTR args, int)
                             cls, L"", WS_POPUP, 0, 0, 0, 0, bar, nullptr, h, nullptr);
     if (!panel)
         return 3;
-    SetLayeredWindowAttributes(panel, 0, 255, LWA_ALPHA);
+
+    auto power = RegisterPowerSettingNotification(panel, &GUID_SESSION_DISPLAY_STATUS, DEVICE_NOTIFY_WINDOW_HANDLE);
     DWORD pid = 0;
     bar = FindWindowW(L"Shell_TrayWnd", nullptr);
     if (bar)
         GetWindowThreadProcessId(bar, &pid);
     auto fg = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, eventHook, 0, 0,
                               WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    auto capture=pid ? SetWinEventHook(EVENT_SYSTEM_CAPTURESTART,EVENT_SYSTEM_CAPTUREEND,nullptr,eventHook,pid,
+                                     0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS) : nullptr;
     auto move = pid ? SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr, eventHook, pid,
                                       0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)
                     : nullptr;
-    if (preview)
-        SetTimer(panel, 3, 12000, nullptr);
+    if (preview && !SetTimer(panel, 3, 12000, nullptr))
+        return 7;
     refresh();
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0)
@@ -487,10 +625,14 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, LPWSTR args, int)
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    if (power)
+        UnregisterPowerSettingNotification(power);
     if (move)
         UnhookWinEvent(move);
+    if (capture)
+        UnhookWinEvent(capture);
     if (fg)
         UnhookWinEvent(fg);
     CloseHandle(lock);
-    return 0;
+    return preview && !shown ? 8 : 0;
 }
