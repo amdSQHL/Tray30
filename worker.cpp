@@ -575,7 +575,7 @@ void refresh(bool minuteTick = false)
         return;
     }
     UINT wait = 60000 - t.wSecond*1000 - t.wMilliseconds;
-    SetTimer(panel,1,wait + (t.wMinute==59 && t.wHour==5 ? 15 : 750),nullptr);
+    SetTimer(panel,1,wait + (t.wMinute==59 ? 15 : 750),nullptr);
     formatClock(t);
     static int failures=0;
     auto retry=[]() {
@@ -596,7 +596,16 @@ void refresh(bool minuteTick = false)
     if (!visible()) { hideClock(); return; }
     if (same) return;
     NativeRows rows;
-    if (!getRows(rows) || rows.hour!=actual) { retry(); return; }
+    if (!getRows(rows) || rows.hour!=actual)
+    {
+        // Explorer can publish the new minute slightly after our hour timer.
+        // Keep the existing glyphs during a bounded wait for the native row.
+        if (t.wMinute==0 && t.wSecond==0 && displayed==actual-1 && displayed>=0 &&
+            IsWindowVisible(panel) && lastDpi==dpi && !wcscmp(dateText,lastDate) &&
+            SetTimer(panel,2,50,nullptr)) return;
+        retry();
+        return;
+    }
     if (IsWindowVisible(panel) && displayed==actual && lastDpi==dpi &&
         !wcscmp(dateText,lastDate) && EqualRect(&previous.time,&rows.time) &&
         EqualRect(&previous.date,&rows.date) && previous.seconds==rows.seconds)
@@ -612,6 +621,25 @@ void refresh(bool minuteTick = false)
     lastDpi=dpi;
     wcscpy(lastDate,dateText);
 }
+// Show Desktop can put Shell_TrayWnd above its visible owned panel.
+// Only repair reversed order. Never activate or move the taskbar itself.
+int orderChecks=0;
+void restoreClockOrder()
+{
+    if (displayOff || !bar || !IsWindowVisible(panel) || !visible()) return;
+    HWND h=GetTopWindow(nullptr);
+    for (int i=0; h && i<256; ++i, h=GetWindow(h,GW_HWNDNEXT))
+    {
+        if (h==panel) return;
+        if (h==bar)
+        {
+            SetWindowPos(panel,HWND_TOPMOST,0,0,0,0,
+                         SWP_NOSIZE|SWP_NOMOVE|SWP_NOACTIVATE|SWP_NOOWNERZORDER);
+            return;
+        }
+    }
+}
+
 void CALLBACK eventHook(HWINEVENTHOOK, DWORD event, HWND w, LONG obj, LONG, DWORD, DWORD)
 {
     if (displayOff) return;
@@ -627,12 +655,24 @@ void CALLBACK eventHook(HWINEVENTHOOK, DWORD event, HWND w, LONG obj, LONG, DWOR
     }
     if (event != EVENT_SYSTEM_FOREGROUND && (obj != OBJID_WINDOW || w != bar))
         return;
-    // Explorer raises its own topmost window on both button-down and release.
+    // Desktop transitions can finish after the foreground notification.
+    if (event==EVENT_SYSTEM_FOREGROUND)
+    {
+        static bool wasDesktop=false;
+        wchar_t name[64]{};
+        GetClassNameW(w,name,64);
+        bool desktop=w==GetShellWindow() || !wcscmp(name,L"WorkerW") || !wcscmp(name,L"Progman");
+        if (desktop || wasDesktop)
+        {
+            orderChecks=4;
+            SetTimer(panel,8,16,nullptr);
+        }
+        wasDesktop=desktop;
+    }
     // Never hide while the tray is still underneath the overlay.
     if (visible() && IsWindowVisible(panel))
     {
-        if (w == bar)
-            SetWindowPos(panel, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
+        restoreClockOrder();
 
         if (event == EVENT_SYSTEM_FOREGROUND)
             return;
@@ -673,6 +713,13 @@ LRESULT CALLBACK proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
         if (wp==7) { layer.track(); return 0; }
         if (wp==4) { checkActivity(); return 0; }
         KillTimer(w, wp);
+        if (wp==8)
+        {
+            restoreClockOrder();
+            if (!displayOff && orderChecks>0)
+                SetTimer(panel,8,--orderChecks ? 16 : 120,nullptr);
+            return 0;
+        }
         if (wp==5) { layer.sync(true); if (IsWindowVisible(panel)) SetTimer(panel,6,100,nullptr); return 0; }
         if (wp==6) { layer.sync(true); return 0; }
         if (wp == 3)
